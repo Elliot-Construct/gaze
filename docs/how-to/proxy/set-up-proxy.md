@@ -5,6 +5,9 @@
 Anthropic adopters must also follow the
 [strict Anthropic Messages contract](../../explanation/proxy/anthropic-messages-contract.md).
 
+For the local Codex CLI and eligible ChatGPT plans, see
+[Run Codex through Gaze with a ChatGPT plan](codex-chatgpt-plan.md).
+
 ## When to use the proxy
 
 Route API-key SDK traffic for OpenAI, Anthropic, or Gemini through Gaze. Keep
