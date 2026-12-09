@@ -1,0 +1,1 @@
+- Add a local Codex runner with Sign in with ChatGPT, isolated Responses pseudonymization, and session routing across authorised workspace registrations with per-account worker capacity.
