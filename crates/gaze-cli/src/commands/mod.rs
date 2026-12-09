@@ -301,6 +301,12 @@ enum ProxyCmd {
         session_ttl: String,
         #[arg(long = "_foreground-daemon", hide = true)]
         foreground_daemon: bool,
+        #[arg(
+            long = "_chatgpt-plan",
+            hide = true,
+            conflicts_with = "foreground_daemon"
+        )]
+        chatgpt_plan: bool,
         /// Launch the isolated memory-only inspection dashboard child.
         #[cfg(feature = "dashboard")]
         #[arg(long)]
@@ -855,6 +861,7 @@ pub(crate) fn dispatch(cli: Cli) -> std::result::Result<(), CliError> {
                 rulepack,
                 session_ttl,
                 foreground_daemon,
+                chatgpt_plan,
                 #[cfg(feature = "dashboard")]
                 dashboard,
                 #[cfg(feature = "dashboard")]
@@ -869,6 +876,7 @@ pub(crate) fn dispatch(cli: Cli) -> std::result::Result<(), CliError> {
                 rulepack,
                 session_ttl,
                 foreground_daemon,
+                chatgpt_plan,
                 #[cfg(feature = "dashboard")]
                 dashboard: proxy_dashboard::DashboardArgs {
                     dashboard,

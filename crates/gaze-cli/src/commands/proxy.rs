@@ -22,6 +22,7 @@ pub(crate) struct ServeArgs {
     pub(crate) rulepack: String,
     pub(crate) session_ttl: String,
     pub(crate) foreground_daemon: bool,
+    pub(crate) chatgpt_plan: bool,
     #[cfg(feature = "dashboard")]
     pub(crate) dashboard: super::proxy_dashboard::DashboardArgs,
 }
@@ -61,24 +62,32 @@ pub(crate) fn serve(args: ServeArgs) -> Result<(), CliError> {
         }
         None => gaze::ProxyPolicy::default(),
     };
-    let mut betas = proxy_policy.anthropic_betas;
-    betas.extend(args.anthropic_betas);
-    let mut anthropic =
-        AnthropicAdapter::builder(args.upstream_anthropic.clone()).ephemeral_sessions();
-    for beta in betas {
-        anthropic = anthropic
-            .allow_beta(beta)
-            .map_err(|_| CliError::ProxyDetail("invalid Anthropic beta allowlist value".into()))?;
-    }
-    let anthropic = anthropic
-        .build()
-        .map_err(|_| CliError::ProxyDetail("invalid Anthropic proxy configuration".into()))?;
-    let mut config = proxy_config(
-        args.bind,
-        args.upstream_openai,
-        anthropic,
-        args.upstream_gemini,
-    );
+    let mut config = if args.chatgpt_plan {
+        let key = std::env::var("GAZE_PLAN_LOCAL_CAPABILITY")
+            .map_err(|_| CliError::ProxyDetail("missing ChatGPT plan local capability".into()))?;
+        let token = std::env::var_os("GAZE_PLAN_TOKEN_PATH")
+            .ok_or_else(|| CliError::ProxyDetail("missing ChatGPT plan token path".into()))?;
+        ProxyConfig::chatgpt_plan(args.bind, &key, PathBuf::from(token)).map_err(map_proxy)?
+    } else {
+        let mut betas = proxy_policy.anthropic_betas;
+        betas.extend(args.anthropic_betas);
+        let mut anthropic =
+            AnthropicAdapter::builder(args.upstream_anthropic.clone()).ephemeral_sessions();
+        for beta in betas {
+            anthropic = anthropic.allow_beta(beta).map_err(|_| {
+                CliError::ProxyDetail("invalid Anthropic beta allowlist value".into())
+            })?;
+        }
+        let anthropic = anthropic
+            .build()
+            .map_err(|_| CliError::ProxyDetail("invalid Anthropic proxy configuration".into()))?;
+        proxy_config(
+            args.bind,
+            args.upstream_openai,
+            anthropic,
+            args.upstream_gemini,
+        )
+    };
     config.session_ttl = parse_duration(&args.session_ttl)?;
     // Names match exactly, so a blank or padded name would silently declare nothing.
     if proxy_policy
@@ -123,6 +132,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<(), CliError> {
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|err| CliError::ProxyDetail(format!("runtime: {err}")))?;
     let foreground_daemon = args.foreground_daemon;
+    let chatgpt_plan = args.chatgpt_plan;
     runtime
         .block_on(gaze_proxy::server::serve_with_bound_ready(
             config,
@@ -135,6 +145,17 @@ pub(crate) fn serve(args: ServeArgs) -> Result<(), CliError> {
                 // the child, so it is written after the bind and never before.
                 if foreground_daemon {
                     daemon::mark_ready(&paths, bound)?;
+                }
+                if chatgpt_plan {
+                    use std::io::{Read, Write};
+                    std::thread::spawn(|| {
+                        let _ = std::io::stdin().read(&mut [0]);
+                        std::process::exit(0);
+                    });
+                    let mut stdout = std::io::stdout().lock();
+                    writeln!(stdout, "{bound}")
+                        .and_then(|_| stdout.flush())
+                        .map_err(|source| gaze_proxy::ProxyError::Server { source })?;
                 }
                 Ok(())
             },
