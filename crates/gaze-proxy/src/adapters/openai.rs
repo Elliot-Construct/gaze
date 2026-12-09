@@ -12,11 +12,54 @@ use crate::adapter::{
 #[non_exhaustive]
 pub struct OpenAiAdapter {
     upstream: Url,
+    chatgpt_plan: bool,
 }
 
 impl OpenAiAdapter {
     pub fn new(upstream: Url) -> Self {
-        Self { upstream }
+        Self {
+            upstream,
+            chatgpt_plan: false,
+        }
+    }
+
+    pub(crate) fn chatgpt_plan(upstream: Url) -> Self {
+        Self {
+            upstream,
+            chatgpt_plan: true,
+        }
+    }
+}
+
+/// Additional text carriers in the stateless Codex history sent on every turn.
+fn collect_plan_input<'a>(
+    surfaces: &mut RequestSurfaces<'a>,
+    path: &SurfacePath,
+    value: &'a mut Value,
+) {
+    let Some(items) = value.as_array_mut() else {
+        return;
+    };
+    for (index, item) in items.iter_mut().enumerate() {
+        let path = path.index(index);
+        if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+            if let Some(tools) = item.get_mut("tools") {
+                walk_all_scalars(surfaces, path.member("tools"), tools);
+            }
+            continue;
+        }
+        let (field, syntax) = match item.get("type").and_then(Value::as_str) {
+            None | Some("message") => ("content", SurfaceSyntax::Text),
+            Some("function_call") => ("arguments", SurfaceSyntax::Json),
+            Some("function_call_output" | "custom_tool_call_output") => {
+                ("output", SurfaceSyntax::Text)
+            }
+            Some("custom_tool_call") => ("input", SurfaceSyntax::Text),
+            _ => continue,
+        };
+        if let Some(content) = item.get_mut(field) {
+            push_text_blocks(surfaces, &path.member(field), content, syntax);
+        }
     }
 }
 
@@ -92,12 +135,12 @@ impl ProviderAdapter for OpenAiAdapter {
                         }
                     }
                     "input" => {
-                        push_text_blocks(
-                            &mut surfaces,
-                            &SurfacePath::root("input"),
-                            value,
-                            SurfaceSyntax::Text,
-                        );
+                        let path = SurfacePath::root("input");
+                        if self.chatgpt_plan {
+                            collect_plan_input(&mut surfaces, &path, value);
+                        } else {
+                            push_text_blocks(&mut surfaces, &path, value, SurfaceSyntax::Text);
+                        }
                     }
                     // The documented end-user identifier. Free-form adopter text and a
                     // first-class PII carrier in practice; opaque to the provider beyond abuse
