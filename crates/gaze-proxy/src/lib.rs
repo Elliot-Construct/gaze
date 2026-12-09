@@ -8,6 +8,7 @@
 
 pub mod adapter;
 pub mod adapters;
+mod chatgpt_plan;
 #[allow(
     dead_code,
     reason = "constructors are consumed by the next server integration checkpoint"
@@ -85,6 +86,7 @@ pub struct ProxyConfig {
     pub(crate) direct_anthropic: Option<Arc<AnthropicAdapter>>,
     pub(crate) inspection: Option<Arc<ProxyInspectionProducerV1>>,
     pub(crate) restore_tools: Arc<BTreeSet<String>>,
+    pub(crate) chatgpt_plan: Option<chatgpt_plan::ChatGptPlan>,
 }
 
 impl ProxyConfig {
@@ -100,6 +102,7 @@ impl ProxyConfig {
             direct_anthropic: None,
             inspection: None,
             restore_tools: Arc::default(),
+            chatgpt_plan: None,
         }
     }
 
@@ -126,7 +129,29 @@ impl ProxyConfig {
             direct_anthropic: Some(adapter),
             inspection: None,
             restore_tools: Arc::default(),
+            chatgpt_plan: None,
         }
+    }
+
+    /// Creates an isolated loopback Responses proxy for one Sign in with ChatGPT session.
+    /// The broker writes an owner-only, atomically replaced access-token file. The
+    /// client receives a separate 64-hex-character local capability.
+    pub fn chatgpt_plan(
+        bind: SocketAddr,
+        capability: &str,
+        token_file: std::path::PathBuf,
+    ) -> Result<Self, ProxyError> {
+        let chatgpt_plan = chatgpt_plan::ChatGptPlan::new(bind, capability, token_file)
+            .ok_or_else(|| ProxyError::DaemonConfig {
+                detail: "invalid ChatGPT plan loopback configuration".into(),
+            })?;
+        let upstream = url::Url::parse(chatgpt_plan::ORIGIN).expect("static OpenAI origin");
+        let mut config = Self::new(
+            bind,
+            vec![Arc::new(adapters::OpenAiAdapter::chatgpt_plan(upstream))],
+        );
+        config.chatgpt_plan = Some(chatgpt_plan);
+        Ok(config)
     }
 
     pub(crate) fn residual_expansion_limit(&self) -> usize {

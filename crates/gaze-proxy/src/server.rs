@@ -29,6 +29,7 @@ use crate::adapter::{
     SseStreamKey, SurfaceSyntax,
 };
 use crate::adapters::anthropic::{AnthropicAdapter, DEFAULT_ANTHROPIC_VERSION};
+use crate::chatgpt_plan;
 use crate::codec::{
     BodyCodec, CodecError, CodecErrorCode, CodecLimits, CodecPhase, InspectionParsedFactsV1,
     ProvedRequestBody, RequestPseudonymizer, RequestTransformContext, ResponseResidualValidator,
@@ -2300,10 +2301,25 @@ pub async fn serve_with_listener(
 
 fn build_app(config: ProxyConfig, pipeline: Arc<Pipeline>) -> Result<Router, ProxyError> {
     let direct = DirectRuntime::from_config(&config)?.map(Arc::new);
+    let client = if config.chatgpt_plan.is_some() {
+        if !config.bind.ip().is_loopback()
+            || direct.is_some()
+            || config.adapters.len() != 1
+            || config.adapters[0].name() != "openai"
+            || config.adapters[0].upstream_base().as_str() != "https://api.openai.com/"
+        {
+            return Err(direct_readiness_error("invalid_chatgpt_plan_configuration"));
+        }
+        hardened_client_builder(DirectClientConfig::default())
+            .build()
+            .map_err(|_| direct_readiness_error("chatgpt_plan_client_configuration"))?
+    } else {
+        Client::new()
+    };
     let state = AppState {
         config: Arc::new(config),
         pipeline,
-        client: Client::new(),
+        client,
         direct,
         sessions: Arc::new(RwLock::new(HashMap::new())),
         started_at: Instant::now(),
@@ -2349,6 +2365,11 @@ async fn proxy(
     request: Request<Body>,
 ) -> Response {
     let (parts, body) = request.into_parts();
+    if let Some(plan) = &state.config.chatgpt_plan {
+        if let Err(status) = plan.admit(peer, &parts.method, &parts.uri, &parts.headers) {
+            return plan_error(status, "ChatGptPlanRouteOrCapability");
+        }
+    }
     let direct_route_candidate = state.direct.is_some()
         && (parts.uri.path() == "/v1/messages" || parts.uri.path().starts_with("/v1/messages/"));
     let direct_ingress = if direct_route_candidate {
@@ -2480,9 +2501,40 @@ async fn proxy_inner(
             },
         );
     }
-    let session = session_for(&state, &headers).await?;
+    let plan = state.config.chatgpt_plan.as_ref();
     let mut json: Value =
         serde_json::from_slice(&body).map_err(|source| ProxyError::InvalidJson { source })?;
+    let mut session_headers = HeaderMap::new();
+    let bearer = if let Some(plan) = plan {
+        if !chatgpt_plan::prepare_body(&mut json) {
+            return Ok(plan_error(
+                StatusCode::BAD_REQUEST,
+                "UnsupportedChatGptPlanRequest",
+            ));
+        }
+        let Some(bearer) = plan.bearer().await else {
+            return Ok(plan_error(
+                StatusCode::UNAUTHORIZED,
+                "ChatGptPlanSignInRequired",
+            ));
+        };
+        session_headers.insert(
+            SESSION_HEADER,
+            HeaderValue::from_str(&plan.session_id).expect("UUID session header"),
+        );
+        Some(bearer)
+    } else {
+        None
+    };
+    let session = session_for(
+        &state,
+        if plan.is_some() {
+            &session_headers
+        } else {
+            &headers
+        },
+    )
+    .await?;
     // Read before redaction mutates the body: it decides how restore writes raw values into the
     // model's answer text.
     let json_output = adapter.requests_json_output(&json);
@@ -2551,7 +2603,17 @@ async fn proxy_inner(
         .client
         .request(method.clone(), upstream_url.clone())
         .json(&json);
-    request = forward_headers(request, &headers);
+    request = if let Some(bearer) = bearer {
+        request
+            .header(axum::http::header::AUTHORIZATION, bearer)
+            .header(axum::http::header::ACCEPT, "text/event-stream")
+            .header(
+                axum::http::header::USER_AGENT,
+                concat!("gaze/", env!("CARGO_PKG_VERSION")),
+            )
+    } else {
+        forward_headers(request, &headers)
+    };
     let upstream = request
         .send()
         .await
@@ -2567,13 +2629,50 @@ async fn proxy_inner(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let bytes = upstream
-        .bytes()
-        .await
-        .map_err(|source| ProxyError::UpstreamUnreachable {
-            url: upstream_url,
-            source,
-        })?;
+    let bytes = if plan.is_some() {
+        if status.is_redirection() {
+            return Ok(plan_error(StatusCode::BAD_GATEWAY, "ChatGptPlanRedirect"));
+        }
+        let mut stream = upstream.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|source| ProxyError::UpstreamUnreachable {
+                url: upstream_url.clone(),
+                source,
+            })?;
+            if chunk.len() > DEFAULT_MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
+                return Ok(plan_error(
+                    StatusCode::BAD_GATEWAY,
+                    "ChatGptPlanResponseLimit",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            let json = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(
+                |_| serde_json::json!({"error": {"code": "ChatGptPlanUpstreamError"}}),
+            );
+            return Ok(plan_response_headers(
+                (status, axum::Json(json)).into_response(),
+                &upstream_headers,
+            ));
+        }
+        if !content_type.contains("text/event-stream") {
+            return Ok(plan_error(
+                StatusCode::BAD_GATEWAY,
+                "ChatGptPlanExpectedStream",
+            ));
+        }
+        Bytes::from(bytes)
+    } else {
+        upstream
+            .bytes()
+            .await
+            .map_err(|source| ProxyError::UpstreamUnreachable {
+                url: upstream_url,
+                source,
+            })?
+    };
 
     let is_sse = content_type.contains("text/event-stream");
     let body = if is_sse {
@@ -2624,11 +2723,33 @@ async fn proxy_inner(
             "application/json"
         },
     );
-    response
+    let response = response
         .body(axum::body::Body::from(body))
         .map_err(|source| ProxyError::DaemonConfig {
             detail: source.to_string(),
-        })
+        })?;
+    Ok(if plan.is_some() {
+        plan_response_headers(response, &upstream_headers)
+    } else {
+        response
+    })
+}
+
+fn plan_error(status: StatusCode, code: &'static str) -> Response {
+    (
+        status,
+        axum::Json(serde_json::json!({"error": {"code": code, "message": code}})),
+    )
+        .into_response()
+}
+
+fn plan_response_headers(mut response: Response, upstream: &HeaderMap) -> Response {
+    for name in ["x-request-id", "retry-after"] {
+        if let Some(value) = upstream.get(name) {
+            response.headers_mut().insert(name, value.clone());
+        }
+    }
+    response
 }
 
 fn prepare_direct_ingress(
